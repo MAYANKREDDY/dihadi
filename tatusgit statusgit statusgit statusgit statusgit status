@@ -1,0 +1,16 @@
+[33mcommit 60c95ffcf10b526e0709bfb2d72a43b6da7b47b5[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m, [m[1;31morigin/main[m[33m)[m
+Author: Mayank Reddy <mayankreddyalla@gmail.com>
+Date:   Mon Nov 30 21:10:42 2026 +0530
+
+    Updated Dihadi application
+
+ app.py               |   9 [32m+[m
+ parser.py            | 411 [32m++++++++++++++++++++[m[31m--[m
+ pitch_deck.html      | 734 [32m+++++++++++++++++++++++++++++++++++++++[m
+ static/app.js        | 945 [32m+++++++++++++++++++++++++++++++++++++++++++[m[31m--------[m
+ static/index.html    |  50 [32m++[m[31m-[m
+ static/languages.js  | 126 [32m++++++[m[31m-[m
+ static/styles.css    | 133 [32m+++++++[m[31m-[m
+ tests/test_api.py    |  31 [32m++[m
+ tests/test_parser.py |  61 [32m++++[m
+ 9 files changed, 2303 insertions(+), 197 deletions(-)

@@ -52,7 +52,9 @@
     <!-- Worker Tab View -->
     <section id="worker-view" class="tab-panel" role="tabpanel" aria-labelledby="tab-worker">
       <div class="greeting-row">
-        <h1 class="greeting">Hello, Ramesh</h1>
+        <h1 class="greeting">
+          Hello, <button type="button" id="edit-name-btn" class="greeting-name-btn" title="Change your name"><span id="greeting-name" dir="auto">Ramesh</span></button>
+        </h1>
       </div>
 
       <!-- Waiting to be paid card -->
@@ -207,7 +209,7 @@
     <section id="employer-view" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-employer">
       <div class="greeting-row">
         <h1 class="greeting">Employer check</h1>
-        <p class="employer-sub">Confirm Ramesh's work or mark confirmed entries as paid.</p>
+        <p class="employer-sub">Confirm <span id="employer-sub-name" dir="auto">Ramesh</span>'s work or mark confirmed entries as paid.</p>
       </div>
 
       <div id="employer-picker-wrap" class="employer-picker-wrap">
@@ -269,6 +271,48 @@
           <span>No, not now</span>
         </button>
       </div>
+    </div>
+  </div>
+
+  <!-- Worker Name Modal (asked right after server permission) -->
+  <div id="name-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="name-modal-title">
+    <div class="modal-card glass-strong">
+      <div class="modal-icon-badge" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+          <circle cx="12" cy="7" r="4" />
+        </svg>
+      </div>
+      <h2 id="name-modal-title" class="modal-title">What is your name?</h2>
+      <p class="modal-body">
+        Say or type your name so employers know whose work record they are confirming.
+      </p>
+      <form id="name-form" class="entry-form" novalidate>
+        <div class="field-group" id="group-user-name">
+          <div class="field-label-row">
+            <label for="user-name-input" class="field-label">Your name</label>
+            <span class="needed-hint hidden" id="needed-user-name">Needed</span>
+          </div>
+          <input type="text" id="user-name-input" class="text-field" dir="auto" placeholder="e.g. Ramesh" autocomplete="name" />
+        </div>
+        <p id="name-voice-status" class="fair-wage-hint hidden" role="status"></p>
+        <div class="modal-actions">
+          <button type="button" id="name-speak-btn" class="btn btn-glass-strong btn-full">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+              <line x1="12" y1="19" x2="12" y2="22" />
+            </svg>
+            <span>Speak your name</span>
+          </button>
+          <button type="submit" id="name-save-btn" class="btn btn-primary btn-full">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+            <span>Continue</span>
+          </button>
+        </div>
+      </form>
     </div>
   </div>
 

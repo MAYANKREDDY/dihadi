@@ -269,6 +269,20 @@ button:disabled {
   color: var(--white);
 }
 
+.greeting-name-btn {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  padding: 2px 6px;
+  border-radius: 10px;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: rgba(255, 153, 51, 0.75);
+  text-underline-offset: 4px;
+  cursor: pointer;
+}
+
 .employer-sub {
   margin: 4px 0 0;
   font-size: 0.95rem;

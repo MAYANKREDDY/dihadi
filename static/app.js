@@ -17,10 +17,12 @@
 
   const STORAGE_CONSENT = "dihadi_consent";
   const STORAGE_LANG = "dihadi_lang";
+  const STORAGE_USER_NAME = "dihadi_user_name";
 
   const state = {
     consent: localStorage.getItem(STORAGE_CONSENT), // "yes" | "no" | null
     langCode: localStorage.getItem(STORAGE_LANG) || "en-IN",
+    userName: localStorage.getItem(STORAGE_USER_NAME) || "Ramesh",
     activeTab: "worker",
     entries: [],
     employers: [],
@@ -34,6 +36,7 @@
     entrySessionId: 0,
     speakSessionId: 0,
     consentVoiceSessionId: 0,
+    nameVoiceSessionId: 0,
     employerVoiceSessionId: 0,
     lastScore: null,
     isLoading: true,
@@ -421,6 +424,13 @@
     $("current-lang-label").textContent = lang.name;
   }
 
+  function renderUserName() {
+    const name = state.userName || "Ramesh";
+    $("greeting-name").textContent = name;
+    $("employer-sub-name").textContent = name;
+    renderEmployerView();
+  }
+
   function renderStats() {
     const score = Number(state.stats.score ?? 0);
     $("unpaid-total").textContent = `₹${state.stats.unpaid_total ?? 0}`;
@@ -601,7 +611,7 @@
           <article class="entry-card glass-strong status-${escapeHtml(entry.status)}">
             <div class="entry-top">
               <div>
-                <h3 class="entry-employer">Worker: Ramesh · For <span dir="auto">${escapeHtml(entry.employer)}</span></h3>
+                <h3 class="entry-employer">Worker: <span dir="auto">${escapeHtml(state.userName || "Ramesh")}</span> · For <span dir="auto">${escapeHtml(entry.employer)}</span></h3>
                 <div class="entry-meta">${escapeHtml(entry.hours)} hrs · ₹${escapeHtml(entry.amount)}</div>
                 <div class="entry-sub"><span>Date: ${escapeHtml(entry.day)}</span></div>
               </div>
@@ -1388,7 +1398,7 @@
       state.employerVoiceSessionId === mySession && state.activeTab === "employer";
 
     const answer = await askYesNoUntilClear({
-      promptText: prompts.employerConfirm(amount),
+      promptText: prompts.employerConfirm(amount, state.userName || "Ramesh"),
       unclearText: prompts.employerUnclear || prompts.unclearTap,
       isStillActive,
       onStatus: (txt) => {
@@ -1472,14 +1482,12 @@
 
     if (answer === "yes") {
       statusEl.classList.add("hidden");
-      setConsent("yes");
       showToast("Saving turned on.");
-      speak(prompts.voiceConsentSaved);
+      await setConsent("yes", { spokenFeedback: prompts.voiceConsentSaved });
     } else if (answer === "no") {
       statusEl.classList.add("hidden");
-      setConsent("no");
       showToast("Saving is turned off.");
-      speak(prompts.voiceConsentDeclined);
+      await setConsent("no", { spokenFeedback: prompts.voiceConsentDeclined });
     } else if (answer === "cancel") {
       statusEl.classList.add("hidden");
     }
@@ -1487,6 +1495,7 @@
 
   function openConsentModal({ autoVoice = true } = {}) {
     state.entrySessionId += 1;
+    state.nameVoiceSessionId += 1;
     abortActiveListening();
     $("consent-voice-status").classList.add("hidden");
     $("consent-modal").classList.remove("hidden");
@@ -1496,7 +1505,7 @@
     }
   }
 
-  function setConsent(value) {
+  async function setConsent(value, { spokenFeedback = null } = {}) {
     state.consentVoiceSessionId += 1;
     abortActiveListening();
     if ("speechSynthesis" in window) {
@@ -1509,6 +1518,175 @@
     $("consent-voice-status").classList.add("hidden");
     $("consent-modal").classList.add("hidden");
     renderConsentState();
+
+    if (spokenFeedback) {
+      await speak(spokenFeedback);
+    }
+
+    if (!localStorage.getItem(STORAGE_USER_NAME)) {
+      openNameModal({ autoVoice: true });
+    }
+  }
+
+  // Worker Name Modal (asked right after server permission)
+  function cleanSpokenName(raw) {
+    let text = String(raw || "").trim();
+    text = text
+      .replace(
+        /^(?:my\s+name\s+is|i\s+am|i'm|this\s+is|name\s+is|mera\s+naam|main|naa\s+peru|en\s+peyar|amar\s+naam|mazhe\s+naav|मेरा\s+नाम|मैं|నా\s+పేరు|என்\s+பெயர்|আমার\s+নাম|माझे\s+नाव)\s+/iu,
+        ""
+      )
+      .replace(/\s+(?:hai|hu|hoon|है|हूँ|అండి|ங்க)$/iu, "")
+      .replace(/^[.,!?\s]+|[.,!?\s]+$/g, "")
+      .trim();
+    return text.slice(0, 60);
+  }
+
+  function saveUserName(rawName) {
+    const clean = String(rawName || "").trim().slice(0, 60);
+    if (!clean) {
+      $("group-user-name").classList.add("is-needed");
+      $("needed-user-name").classList.remove("hidden");
+      $("user-name-input").focus();
+      return false;
+    }
+    state.nameVoiceSessionId += 1;
+    abortActiveListening();
+    if ("speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (_) {}
+    }
+    state.userName = clean;
+    localStorage.setItem(STORAGE_USER_NAME, clean);
+    $("name-voice-status").classList.add("hidden");
+    $("name-modal").classList.add("hidden");
+    renderUserName();
+    showToast(`Hello, ${clean}`);
+    return true;
+  }
+
+  async function startNameVoicePrompt({ autoStarted = false } = {}) {
+    state.nameVoiceSessionId += 1;
+    const mySession = state.nameVoiceSessionId;
+    const { prompts } = getPrompts();
+    const statusEl = $("name-voice-status");
+    const speakBtn = $("name-speak-btn");
+    const speakLabel = speakBtn ? speakBtn.querySelector("span") : null;
+    const isStillActive = () =>
+      state.nameVoiceSessionId === mySession && !$("name-modal").classList.contains("hidden");
+
+    let retrying = false;
+
+    try {
+      while (isStillActive()) {
+        const question = prompts.askUserName || "What is your name?";
+        const spokenLine = retrying
+          ? `${prompts.didNotCatchPrefix || "I did not catch that."} ${question}`
+          : question;
+
+        statusEl.textContent = spokenLine;
+        statusEl.classList.remove("hidden");
+        statusEl.classList.toggle("is-below", retrying);
+        if (speakLabel) speakLabel.textContent = "Speaking...";
+        $("user-name-input").focus();
+
+        await speak(spokenLine);
+        if (!isStillActive()) return;
+
+        await sleep(180);
+        if (!isStillActive()) return;
+
+        statusEl.textContent = `${question} (Listening...)`;
+        if (speakLabel) speakLabel.textContent = "Listening...";
+        let reply = "";
+        try {
+          reply = await listenOnce({
+            onInterim: (partial) => {
+              statusEl.textContent = `${question} — "${partial}"`;
+            },
+          });
+        } catch (err) {
+          if (!isStillActive() || err?.code === "aborted") return;
+          if (err?.code === "no-speech") {
+            retrying = true;
+            continue;
+          }
+          if (autoStarted && (err?.code === "permission" || err?.code === "unsupported")) {
+            statusEl.textContent = "Tap Speak your name to answer by voice, or type below.";
+            statusEl.classList.remove("is-below");
+            return;
+          }
+          const msg = friendlyVoiceError(err);
+          statusEl.textContent = msg;
+          statusEl.classList.add("is-below");
+          speak(msg);
+          return;
+        }
+
+        if (!isStillActive()) return;
+        const cleaned = cleanSpokenName(reply);
+        if (!cleaned) {
+          retrying = true;
+          continue;
+        }
+
+        $("user-name-input").value = cleaned;
+        $("group-user-name").classList.remove("is-needed");
+        $("needed-user-name").classList.add("hidden");
+
+        const confirmPrompt = prompts.confirmUserName
+          ? prompts.confirmUserName(cleaned)
+          : `Your name is ${cleaned}. Is this correct?`;
+
+        const yn = await askYesNoUntilClear({
+          promptText: confirmPrompt,
+          unclearText: prompts.nameUnclear || "Please say Yes if that is your name, or No to say it again.",
+          isStillActive,
+          onStatus: (txt, isRetry) => {
+            statusEl.textContent = txt;
+            statusEl.classList.remove("hidden");
+            statusEl.classList.toggle("is-below", Boolean(isRetry));
+            if (speakLabel) {
+              speakLabel.textContent = txt.includes("(Listening...)") ? "Listening..." : "Speaking...";
+            }
+          },
+          onHardError: (err) => {
+            const msg = friendlyVoiceError(err);
+            statusEl.textContent = msg;
+            statusEl.classList.add("is-below");
+            speak(msg);
+          },
+        });
+
+        if (yn === "yes") {
+          saveUserName(cleaned);
+          return;
+        }
+        if (yn === "no") {
+          $("user-name-input").value = "";
+          retrying = false;
+          continue;
+        }
+        return;
+      }
+    } finally {
+      if (speakLabel) speakLabel.textContent = "Speak your name";
+    }
+  }
+
+  function openNameModal({ autoVoice = true } = {}) {
+    state.nameVoiceSessionId += 1;
+    abortActiveListening();
+    $("user-name-input").value = localStorage.getItem(STORAGE_USER_NAME) || "";
+    $("group-user-name").classList.remove("is-needed");
+    $("needed-user-name").classList.add("hidden");
+    $("name-voice-status").classList.add("hidden");
+    $("name-modal").classList.remove("hidden");
+    $("user-name-input").focus();
+    if (autoVoice) {
+      startNameVoicePrompt({ autoStarted: true });
+    }
   }
 
   // Event wiring
@@ -1623,13 +1801,38 @@
     $("entry-fix-consent-btn").addEventListener("click", () => openConsentModal({ autoVoice: true }));
 
     $("consent-yes-btn").addEventListener("click", () => {
-      setConsent("yes");
       showToast("Saving turned on.");
+      setConsent("yes");
     });
 
     $("consent-no-btn").addEventListener("click", () => {
-      setConsent("no");
       showToast("Saving is turned off.");
+      setConsent("no");
+    });
+
+    // Worker name modal events
+    $("edit-name-btn").addEventListener("click", () => openNameModal({ autoVoice: true }));
+    $("name-speak-btn").addEventListener("click", () => {
+      startNameVoicePrompt({ autoStarted: false });
+    });
+    $("user-name-input").addEventListener("pointerdown", () => {
+      state.nameVoiceSessionId += 1;
+      abortActiveListening();
+    });
+    $("user-name-input").addEventListener("input", () => {
+      state.nameVoiceSessionId += 1;
+      abortActiveListening();
+      if ($("user-name-input").value.trim()) {
+        $("group-user-name").classList.remove("is-needed");
+        $("needed-user-name").classList.add("hidden");
+      }
+    });
+    $("name-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!saveUserName($("user-name-input").value)) {
+        const { prompts } = getPrompts();
+        speak(prompts.askUserName || "What is your name?");
+      }
     });
 
     // Language sheet events
@@ -1692,7 +1895,9 @@
   // Initialize
   function init() {
     const hasSavedLang = Boolean(localStorage.getItem(STORAGE_LANG));
+    const hasSavedName = Boolean(localStorage.getItem(STORAGE_USER_NAME));
     renderLanguageLabel();
+    renderUserName();
     renderConsentState();
     bindEvents();
     loadAllData();
@@ -1700,6 +1905,8 @@
       openLanguageSheet({ isOnboarding: true });
     } else if (state.consent !== "yes" && state.consent !== "no") {
       openConsentModal();
+    } else if (!hasSavedName) {
+      openNameModal({ autoVoice: true });
     }
   }
 
