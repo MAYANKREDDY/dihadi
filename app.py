@@ -19,7 +19,16 @@ def create_app(db_path: str | None = None) -> Flask:
 
     resolved_db = db_path or db.get_default_db_path()
     app.config["DB_PATH"] = resolved_db
+    app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
     db.init_db(resolved_db)
+
+    @app.after_request
+    def add_no_cache_headers(response: Any) -> Any:
+        if request.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        else:
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return response
 
     @app.get("/")
     def index() -> Any:

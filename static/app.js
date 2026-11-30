@@ -28,6 +28,14 @@
     stats: { days_logged: 0, confirmed_count: 0, unpaid_total: 0, score: 0 },
     currentTranscript: "",
     isListening: false,
+    activeRecognition: null,
+    activeUtterance: null,
+    onboardingPending: false,
+    entrySessionId: 0,
+    speakSessionId: 0,
+    consentVoiceSessionId: 0,
+    employerVoiceSessionId: 0,
+    lastScore: null,
     isLoading: true,
     voices: [],
     confirmResolver: null,
@@ -91,6 +99,32 @@
     });
   }
 
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function abortActiveListening() {
+    if (state.activeRecognition) {
+      try {
+        state.activeRecognition.abort();
+      } catch (_) {}
+      state.activeRecognition = null;
+    }
+  }
+
+  function pickVoice(targetLang) {
+    if (!state.voices || state.voices.length === 0) return null;
+    const exact = targetLang.toLowerCase();
+    const base = exact.split("-")[0];
+    return (
+      state.voices.find((v) => v.localService && v.lang.toLowerCase() === exact) ||
+      state.voices.find((v) => v.localService && (v.lang.toLowerCase().startsWith(base + "-") || v.lang.toLowerCase() === base)) ||
+      state.voices.find((v) => v.lang.toLowerCase() === exact) ||
+      state.voices.find((v) => v.lang.toLowerCase().startsWith(base + "-") || v.lang.toLowerCase() === base) ||
+      null
+    );
+  }
+
   // Speech output helper: stops prior speech, resolves on end or 9-second timeout
   function speak(text, forcedLang = null) {
     return new Promise((resolve) => {
@@ -98,10 +132,14 @@
         resolve();
         return;
       }
-      try {
-        window.speechSynthesis.cancel();
-      } catch (_) {
-        // Ignore cancel errors
+
+      refreshVoices();
+      const synth = window.speechSynthesis;
+      const wasActive = synth.speaking || synth.pending;
+      if (wasActive) {
+        try {
+          synth.cancel();
+        } catch (_) {}
       }
 
       const { speakLang } = getPrompts();
@@ -110,19 +148,19 @@
       utter.lang = targetLang;
       utter.rate = 0.96;
 
-      if (state.voices.length > 0) {
-        const base = targetLang.split("-")[0].toLowerCase();
-        const match =
-          state.voices.find((v) => v.lang.toLowerCase() === targetLang.toLowerCase()) ||
-          state.voices.find((v) => v.lang.toLowerCase().startsWith(base + "-") || v.lang.toLowerCase() === base);
-        if (match) utter.voice = match;
-      }
+      const match = pickVoice(targetLang);
+      if (match) utter.voice = match;
+
+      state.activeUtterance = utter;
 
       let done = false;
       const finish = () => {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        if (state.activeUtterance === utter) {
+          state.activeUtterance = null;
+        }
         resolve();
       };
 
@@ -130,17 +168,53 @@
       utter.onend = finish;
       utter.onerror = finish;
 
-      try {
-        window.speechSynthesis.speak(utter);
-      } catch (_) {
-        finish();
+      const startSpeaking = () => {
+        if (done) return;
+        try {
+          if (synth.paused) synth.resume();
+          synth.speak(utter);
+        } catch (_) {
+          finish();
+        }
+      };
+
+      if (wasActive) {
+        setTimeout(startSpeaking, 60);
+      } else {
+        startSpeaking();
       }
     });
   }
 
-  // Speech input helper: listens for one utterance and returns transcript or rejects with reason
-  function listenOnce() {
-    return new Promise((resolve, reject) => {
+  function friendlyVoiceError(err) {
+    const { prompts } = getPrompts();
+    switch (err?.code) {
+      case "permission":
+        return prompts.errPermission;
+      case "no-mic":
+        return prompts.errNoMic;
+      case "unsupported":
+        return prompts.errUnsupported;
+      case "insecure":
+        return prompts.errInsecure;
+      case "lang-unsupported":
+        return prompts.errLangUnsupported;
+      case "offline":
+        return prompts.errOffline;
+      case "network":
+        return prompts.errServer;
+      default:
+        return prompts.errNoSpeech;
+    }
+  }
+
+  // Speech input helper: listens for one utterance (with live interim results) and returns transcript
+  function listenOnce({ onInterim = null, langOverride = null } = {}) {
+    return new Promise(async (resolve, reject) => {
+      if (!window.isSecureContext) {
+        reject({ code: "insecure", message: "Secure context required" });
+        return;
+      }
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (!SR) {
         reject({ code: "unsupported", message: "Unsupported browser" });
@@ -151,44 +225,99 @@
         return;
       }
 
+      abortActiveListening();
+
       const recognition = new SR();
-      const lang = getLangObj();
-      recognition.lang = lang.code;
-      recognition.interimResults = false;
+      const langCode = langOverride || getLangObj().code;
+      recognition.lang = langCode;
+      recognition.interimResults = true;
       recognition.maxAlternatives = 1;
       recognition.continuous = false;
 
+      // Progressive enhancement: use on-device recognition when browser reports it available
+      if (typeof SR.available === "function") {
+        try {
+          const avail = await SR.available({ langs: [langCode], processLocally: true });
+          if (avail === "available" && "processLocally" in recognition) {
+            recognition.processLocally = true;
+          }
+        } catch (_) {}
+      }
+
+      state.activeRecognition = recognition;
+      let latestTranscript = "";
+      let finalTranscript = "";
       let settled = false;
+
+      const cleanup = () => {
+        clearTimeout(safetyTimer);
+        if (state.activeRecognition === recognition) {
+          state.activeRecognition = null;
+        }
+      };
+
       const safetyTimer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        cleanup();
         try {
           recognition.abort();
         } catch (_) {}
-        reject({ code: "no-speech", message: "No speech heard" });
-      }, 10000);
+        const best = (finalTranscript || latestTranscript).trim();
+        if (best) {
+          resolve(best);
+        } else {
+          reject({ code: "no-speech", message: "No speech heard" });
+        }
+      }, 12000);
 
       recognition.onresult = (event) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(safetyTimer);
-        const transcript = event.results?.[0]?.[0]?.transcript?.trim() || "";
-        if (!transcript) {
-          reject({ code: "no-speech", message: "No speech heard" });
-        } else {
-          resolve(transcript);
+        let interim = "";
+        let finalized = "";
+        for (let i = 0; i < event.results.length; i += 1) {
+          const part = event.results[i][0]?.transcript || "";
+          if (event.results[i].isFinal) {
+            finalized += (finalized ? " " : "") + part;
+          } else {
+            interim += (interim ? " " : "") + part;
+          }
+        }
+        if (finalized.trim()) {
+          finalTranscript = finalized.trim();
+        }
+        latestTranscript = (finalTranscript || interim).trim();
+
+        if (latestTranscript && typeof onInterim === "function") {
+          onInterim(latestTranscript);
+        }
+
+        if (finalTranscript && !settled) {
+          settled = true;
+          cleanup();
+          try {
+            recognition.stop();
+          } catch (_) {}
+          resolve(finalTranscript);
         }
       };
 
       recognition.onerror = (event) => {
         if (settled) return;
         settled = true;
-        clearTimeout(safetyTimer);
+        cleanup();
         const err = event.error || "";
         if (err === "not-allowed" || err === "service-not-allowed") {
           reject({ code: "permission", message: "Permission denied" });
+        } else if (err === "audio-capture") {
+          reject({ code: "no-mic", message: "No microphone found" });
+        } else if (err === "language-not-supported") {
+          reject({ code: "lang-unsupported", message: "Language not supported" });
         } else if (err === "network") {
           reject({ code: "network", message: "Network error" });
+        } else if (err === "aborted") {
+          const best = (finalTranscript || latestTranscript).trim();
+          if (best) resolve(best);
+          else reject({ code: "aborted", message: "Listening stopped" });
         } else {
           reject({ code: "no-speech", message: "No speech heard" });
         }
@@ -197,15 +326,20 @@
       recognition.onend = () => {
         if (settled) return;
         settled = true;
-        clearTimeout(safetyTimer);
-        reject({ code: "no-speech", message: "No speech heard" });
+        cleanup();
+        const best = (finalTranscript || latestTranscript).trim();
+        if (best) {
+          resolve(best);
+        } else {
+          reject({ code: "no-speech", message: "No speech heard" });
+        }
       };
 
       try {
         recognition.start();
       } catch (_) {
         settled = true;
-        clearTimeout(safetyTimer);
+        cleanup();
         reject({ code: "unsupported", message: "Could not start speech recognition" });
       }
     });
@@ -239,6 +373,7 @@
       throw new Error("OFFLINE");
     }
     const res = await fetch(url, {
+      cache: "no-store",
       headers: { "Content-Type": "application/json", ...(options.headers || {}) },
       ...options,
     });
@@ -246,9 +381,11 @@
     return { status: res.status, ok: res.ok, data };
   }
 
-  async function loadAllData() {
-    state.isLoading = true;
-    renderLedger();
+  async function loadAllData({ silent = false } = {}) {
+    if (!silent) {
+      state.isLoading = true;
+      renderLedger();
+    }
     try {
       const [statsRes, entriesRes, empRes] = await Promise.all([
         apiFetch("/api/stats"),
@@ -285,10 +422,21 @@
   }
 
   function renderStats() {
+    const score = Number(state.stats.score ?? 0);
     $("unpaid-total").textContent = `₹${state.stats.unpaid_total ?? 0}`;
     $("stat-days").textContent = String(state.stats.days_logged ?? 0);
     $("stat-confirmed").textContent = String(state.stats.confirmed_count ?? 0);
-    $("stat-score").textContent = String(state.stats.score ?? 0);
+    $("stat-score").textContent = String(score);
+    const clamped = Math.max(0, Math.min(100, score));
+    $("score-bar-fill").style.width = `${clamped}%`;
+
+    const tile = $("score-tile");
+    if (state.lastScore !== null && score > state.lastScore) {
+      tile.classList.remove("score-boost");
+      void tile.offsetWidth;
+      tile.classList.add("score-boost");
+    }
+    state.lastScore = score;
   }
 
   function statusStampHtml(status) {
@@ -500,8 +648,14 @@
       .join("");
   }
 
-  function openLanguageSheet() {
+  function openLanguageSheet({ isOnboarding = false } = {}) {
     refreshVoices();
+    if (isOnboarding) {
+      state.onboardingPending = true;
+      $("lang-sheet-title").textContent = "Choose your language";
+    } else {
+      $("lang-sheet-title").textContent = "Choose language";
+    }
     $("lang-search-input").value = "";
     renderLanguageList("");
     $("language-sheet").classList.remove("hidden");
@@ -510,6 +664,14 @@
 
   function closeLanguageSheet() {
     $("language-sheet").classList.add("hidden");
+    if (state.onboardingPending) {
+      state.onboardingPending = false;
+      localStorage.setItem(STORAGE_LANG, state.langCode);
+      renderLanguageLabel();
+      if (state.consent !== "yes" && state.consent !== "no") {
+        openConsentModal();
+      }
+    }
   }
 
   // Entry Sheet & Fair Wage
@@ -570,44 +732,406 @@
     }
   }
 
-  async function openEntrySheet(parsed, transcript = "") {
+  async function parseFollowUpReply(field, reply) {
+    const clean = (reply || "").trim();
+    if (!clean) return {};
+
+    let parsed = {};
+    try {
+      const res = await apiFetch("/api/parse", {
+        method: "POST",
+        body: JSON.stringify({ text: clean }),
+      });
+      if (res.ok) parsed = res.data || {};
+    } catch (_) {}
+
+    if (field === "hours" && parsed.hours == null) {
+      try {
+        const res = await apiFetch("/api/parse", {
+          method: "POST",
+          body: JSON.stringify({ text: `${clean} hours` }),
+        });
+        if (res.ok && res.data?.hours != null) {
+          parsed.hours = res.data.hours;
+        }
+      } catch (_) {}
+    } else if (field === "amount" && parsed.amount == null) {
+      try {
+        const res = await apiFetch("/api/parse", {
+          method: "POST",
+          body: JSON.stringify({ text: `${clean} rupees` }),
+        });
+        if (res.ok && res.data?.amount != null) {
+          parsed.amount = res.data.amount;
+        }
+      } catch (_) {}
+    } else if (field === "employer" && !parsed.employer) {
+      try {
+        const res = await apiFetch("/api/parse", {
+          method: "POST",
+          body: JSON.stringify({ text: `for ${clean}` }),
+        });
+        if (res.ok && res.data?.employer) {
+          parsed.employer = res.data.employer;
+        }
+      } catch (_) {}
+      if (!parsed.employer) {
+        parsed.employer = clean
+          .replace(/^(?:it\s+is|it's|name\s+is|employer\s+is|for|at|with)\s+/i, "")
+          .replace(/[.,!?]+$/, "")
+          .trim();
+      }
+    }
+
+    return parsed;
+  }
+
+  function isCancelUtterance(text) {
+    const cleaned = String(text || "").trim().toLowerCase();
+    return /^(?:cancel|stop|close|exit|quit|band karo|ruko|aapu|niruthu|रद्द|बंद करो|ఆపు|நிறுத்து)$/i.test(
+      cleaned
+    );
+  }
+
+  async function askYesNoUntilClear({
+    promptText,
+    unclearText,
+    isStillActive,
+    onStatus = null,
+    onHardError = null,
+  }) {
+    const { prompts } = getPrompts();
+    if (typeof onStatus === "function") onStatus(promptText, false);
+    await speak(promptText);
+
+    while (isStillActive()) {
+      await sleep(180);
+      if (!isStillActive()) return "aborted";
+
+      if (typeof onStatus === "function") onStatus(`${promptText} (Listening...)`, false);
+
+      let reply = "";
+      try {
+        reply = await listenOnce({
+          onInterim: (partial) => {
+            if (typeof onStatus === "function") {
+              onStatus(`${promptText} — "${partial}"`, false);
+            }
+          },
+        });
+      } catch (err) {
+        if (!isStillActive() || err?.code === "aborted") {
+          return "aborted";
+        }
+        if (err?.code === "no-speech") {
+          const retryLine = `${prompts.didNotCatchPrefix || "I did not catch that."} ${unclearText}`;
+          if (typeof onStatus === "function") onStatus(retryLine, true);
+          await speak(retryLine);
+          continue;
+        }
+        if (typeof onHardError === "function") {
+          onHardError(err);
+        }
+        return "error";
+      }
+
+      if (!isStillActive()) return "aborted";
+      if (isCancelUtterance(reply)) return "cancel";
+
+      const yn = window.DIHADI_YES_NO.detect(reply);
+      if (yn === "yes" || yn === "no") {
+        return yn;
+      }
+
+      const retryLine = `${prompts.didNotCatchPrefix || "I did not catch that."} ${unclearText}`;
+      if (typeof onStatus === "function") onStatus(retryLine, true);
+      await speak(retryLine);
+    }
+
+    return "aborted";
+  }
+
+  function getFieldConfig(field) {
+    const { prompts } = getPrompts();
+    if (field === "hours") {
+      return {
+        field: "hours",
+        question: prompts.askMissingHours || prompts.fillEmpty,
+        inputEl: $("field-hours"),
+        isMissing: () => {
+          const v = Number($("field-hours").value);
+          return !Number.isFinite(v) || v <= 0;
+        },
+        sectionPrompt: (val) =>
+          prompts.confirmSectionHours
+            ? prompts.confirmSectionHours(val)
+            : `Hours is ${val}. Is this correct?`,
+      };
+    }
+    if (field === "amount") {
+      return {
+        field: "amount",
+        question: prompts.askMissingAmount || prompts.fillEmpty,
+        inputEl: $("field-amount"),
+        isMissing: () => {
+          const v = Number($("field-amount").value);
+          return !Number.isFinite(v) || v <= 0;
+        },
+        sectionPrompt: (val) =>
+          prompts.confirmSectionAmount
+            ? prompts.confirmSectionAmount(val)
+            : `Amount is ${val} rupees. Is this correct?`,
+      };
+    }
+    return {
+      field: "employer",
+      question: prompts.askMissingEmployer || prompts.fillEmpty,
+      inputEl: $("field-employer"),
+      isMissing: () => !$("field-employer").value.trim(),
+      sectionPrompt: (val) =>
+        prompts.confirmSectionEmployer
+          ? prompts.confirmSectionEmployer(val)
+          : `Employer is ${val}. Is this correct?`,
+    };
+  }
+
+  async function askFieldUntilFilled(field, sessionId, { fromVoice = false, allowMultipleFill = true } = {}) {
+    const promptEl = $("entry-voice-prompt");
+    const { prompts } = getPrompts();
+    const cfg = getFieldConfig(field);
+    const isStillActive = () =>
+      state.entrySessionId === sessionId && !$("entry-sheet").classList.contains("hidden");
+    let retrying = false;
+
+    while (isStillActive() && cfg.isMissing()) {
+      const spokenPrompt = retrying
+        ? `${prompts.didNotCatchPrefix || "I did not catch that."} ${cfg.question}`
+        : cfg.question;
+
+      promptEl.textContent = spokenPrompt;
+      promptEl.classList.remove("hidden");
+      cfg.inputEl.focus();
+
+      await speak(spokenPrompt);
+      if (!fromVoice || !isStillActive()) return "aborted";
+
+      await sleep(180);
+      if (!isStillActive()) return "aborted";
+
+      promptEl.textContent = `${cfg.question} (Listening...)`;
+      let reply = "";
+      try {
+        reply = await listenOnce({
+          onInterim: (partial) => {
+            promptEl.textContent = `${cfg.question} — "${partial}"`;
+          },
+        });
+      } catch (err) {
+        if (!isStillActive() || err?.code === "aborted") return "aborted";
+        if (err?.code === "no-speech") {
+          retrying = true;
+          continue;
+        }
+        const msg = friendlyVoiceError(err);
+        promptEl.textContent = msg;
+        await speak(msg);
+        return "error";
+      }
+
+      if (!isStillActive()) return "aborted";
+      if (isCancelUtterance(reply)) return "cancel";
+
+      const followUp = await parseFollowUpReply(field, reply);
+      if (!isStillActive()) return "aborted";
+
+      if (field === "employer" || allowMultipleFill) {
+        if (followUp.employer && !$("field-employer").value.trim()) {
+          $("field-employer").value = followUp.employer;
+        }
+      }
+      if (field === "hours" || allowMultipleFill) {
+        if (followUp.hours != null && !$("field-hours").value) {
+          $("field-hours").value = followUp.hours;
+        }
+      }
+      if (field === "amount" || allowMultipleFill) {
+        if (followUp.amount != null && !$("field-amount").value) {
+          $("field-amount").value = followUp.amount;
+        }
+      }
+      if (followUp.skill && !$("field-skill").value) {
+        $("field-skill").value = followUp.skill;
+      }
+
+      state.currentTranscript = [state.currentTranscript, reply]
+        .filter(Boolean)
+        .join(" | ")
+        .slice(0, 500);
+
+      updateFieldNeededUI();
+      await refreshFairWageHint();
+
+      if (cfg.isMissing()) {
+        retrying = true;
+        continue;
+      }
+      return "filled";
+    }
+
+    return cfg.isMissing() ? "aborted" : "filled";
+  }
+
+  async function runEntryVoiceAssistant(sessionId, { fromVoice = false } = {}) {
+    const promptEl = $("entry-voice-prompt");
+    const { prompts } = getPrompts();
+    const isStillActive = () =>
+      state.entrySessionId === sessionId && !$("entry-sheet").classList.contains("hidden");
+
+    const setPromptStatus = (text) => {
+      promptEl.textContent = text;
+      promptEl.classList.remove("hidden");
+    };
+
+    const handleHardError = (err) => {
+      const msg = friendlyVoiceError(err);
+      setPromptStatus(msg);
+      speak(msg);
+    };
+
+    // 1. Ask for any missing required boxes until all three are understood and filled
+    for (const field of ["employer", "hours", "amount"]) {
+      if (!isStillActive()) return;
+      const cfg = getFieldConfig(field);
+      if (cfg.isMissing()) {
+        const res = await askFieldUntilFilled(field, sessionId, {
+          fromVoice,
+          allowMultipleFill: true,
+        });
+        if (res === "cancel") {
+          closeEntrySheet();
+          showToast("Cancelled.");
+          return;
+        }
+        if (res !== "filled") return;
+      }
+    }
+
+    // 2. Full readback confirmation; if user says No (wrong), verify section by section
+    while (isStillActive()) {
+      const empVal = $("field-employer").value.trim();
+      const hrsVal = $("field-hours").value;
+      const amtVal = $("field-amount").value;
+      const confirmText = prompts.entryConfirm(empVal, hrsVal, amtVal);
+
+      if (!fromVoice) {
+        setPromptStatus(confirmText);
+        await speak(confirmText);
+        return;
+      }
+
+      const answer = await askYesNoUntilClear({
+        promptText: confirmText,
+        unclearText: prompts.confirmUnclear || "Please say Yes to save, or No if something is wrong.",
+        isStillActive,
+        onStatus: (txt) => setPromptStatus(txt),
+        onHardError: handleHardError,
+      });
+
+      if (answer === "yes") {
+        await submitEntryForm();
+        return;
+      }
+      if (answer === "cancel") {
+        closeEntrySheet();
+        showToast("Cancelled.");
+        return;
+      }
+      if (answer !== "no") {
+        return;
+      }
+
+      // User said it is wrong -> check every section one by one; only advance when confirmed Yes
+      for (const field of ["employer", "hours", "amount"]) {
+        const cfg = getFieldConfig(field);
+        let sectionConfirmed = false;
+
+        while (isStillActive() && !sectionConfirmed) {
+          if (cfg.isMissing()) {
+            const fillRes = await askFieldUntilFilled(field, sessionId, {
+              fromVoice: true,
+              allowMultipleFill: false,
+            });
+            if (fillRes === "cancel") {
+              closeEntrySheet();
+              showToast("Cancelled.");
+              return;
+            }
+            if (fillRes !== "filled") return;
+          }
+
+          cfg.inputEl.focus();
+          const currentVal = cfg.inputEl.value.trim();
+          const secAns = await askYesNoUntilClear({
+            promptText: cfg.sectionPrompt(currentVal),
+            unclearText: prompts.sectionUnclear || "Please say Yes if this is correct, or No to change it.",
+            isStillActive,
+            onStatus: (txt) => setPromptStatus(txt),
+            onHardError: handleHardError,
+          });
+
+          if (secAns === "yes") {
+            sectionConfirmed = true;
+          } else if (secAns === "no") {
+            cfg.inputEl.value = "";
+            updateFieldNeededUI();
+            await refreshFairWageHint();
+            const refill = await askFieldUntilFilled(field, sessionId, {
+              fromVoice: true,
+              allowMultipleFill: false,
+            });
+            if (refill === "cancel") {
+              closeEntrySheet();
+              showToast("Cancelled.");
+              return;
+            }
+            if (refill !== "filled") return;
+            // Loop back to confirm the updated value for this same section
+          } else if (secAns === "cancel") {
+            closeEntrySheet();
+            showToast("Cancelled.");
+            return;
+          } else {
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  async function openEntrySheet(parsed, transcript = "", { fromVoice = false } = {}) {
+    state.entrySessionId += 1;
+    const sessionId = state.entrySessionId;
+
     state.currentTranscript = transcript;
     $("field-employer").value = parsed.employer || "";
     $("field-hours").value = parsed.hours ?? "";
     $("field-amount").value = parsed.amount ?? "";
     $("field-skill").value = parsed.skill || "";
 
+    $("entry-voice-prompt").classList.add("hidden");
+
     renderConsentState();
-    const { empMissing, hrsMissing, amtMissing } = updateFieldNeededUI();
+    updateFieldNeededUI();
     await refreshFairWageHint();
     $("entry-sheet").classList.remove("hidden");
 
-    const { prompts } = getPrompts();
-    if (!empMissing && !hrsMissing && !amtMissing) {
-      await speak(prompts.entryConfirm(parsed.employer, parsed.hours, parsed.amount));
-      if ($("entry-sheet").classList.contains("hidden")) return;
-      try {
-        const reply = await listenOnce();
-        if ($("entry-sheet").classList.contains("hidden")) return;
-        const yn = window.DIHADI_YES_NO.detect(reply);
-        if (yn === "yes") {
-          await submitEntryForm();
-        } else if (yn === "no") {
-          closeEntrySheet();
-          showToast("Cancelled.");
-        }
-      } catch (_) {
-        // Silence or unsupported leaves the sheet open for tapping
-      }
-    } else {
-      await speak(prompts.fillEmpty);
-      if (empMissing) $("field-employer").focus();
-      else if (hrsMissing) $("field-hours").focus();
-      else if (amtMissing) $("field-amount").focus();
-    }
+    await runEntryVoiceAssistant(sessionId, { fromVoice });
   }
 
   function closeEntrySheet() {
+    state.entrySessionId += 1;
+    abortActiveListening();
+    $("entry-voice-prompt").classList.add("hidden");
     $("entry-sheet").classList.add("hidden");
     if ("speechSynthesis" in window) {
       try {
@@ -616,7 +1140,7 @@
     }
   }
 
-  async function parseAndOpenSheet(text) {
+  async function parseAndOpenSheet(text, { fromVoice = false } = {}) {
     const clean = (text || "").trim();
     if (!clean) {
       showToast("Please say or type your day's work.");
@@ -631,7 +1155,7 @@
         showToast(res.data.error || "Could not check that text.");
         return;
       }
-      await openEntrySheet(res.data, clean);
+      await openEntrySheet(res.data, clean, { fromVoice });
     } catch (err) {
       const { prompts } = getPrompts();
       const msg = err.message === "OFFLINE" ? prompts.errOffline : prompts.errServer;
@@ -641,6 +1165,14 @@
   }
 
   async function submitEntryForm(force = false) {
+    state.entrySessionId += 1;
+    abortActiveListening();
+    if ("speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (_) {}
+    }
+
     if (state.consent !== "yes") {
       showToast("Turn saving on from Permission to save entries.");
       return;
@@ -649,7 +1181,14 @@
     const { empMissing, hrsMissing, amtMissing } = updateFieldNeededUI();
     const { prompts } = getPrompts();
     if (empMissing || hrsMissing || amtMissing) {
-      speak(prompts.fillEmpty);
+      const msg = empMissing
+        ? prompts.askMissingEmployer
+        : hrsMissing
+        ? prompts.askMissingHours
+        : prompts.askMissingAmount;
+      $("entry-voice-prompt").textContent = msg;
+      $("entry-voice-prompt").classList.remove("hidden");
+      speak(msg);
       if (empMissing) $("field-employer").focus();
       else if (hrsMissing) $("field-hours").focus();
       else $("field-amount").focus();
@@ -718,7 +1257,7 @@
       $("voice-feedback").classList.add("hidden");
       showToast("Saved.");
       speak(prompts.saved);
-      await loadAllData();
+      await loadAllData({ silent: true });
     } catch (err) {
       const msg = err.message === "OFFLINE" ? prompts.errOffline : prompts.errServer;
       showToast(msg);
@@ -726,13 +1265,33 @@
     }
   }
 
-  // Speak Orb handler
+  // Speak Orb handler (keeps asking on silence until speech is heard or stopped)
   async function handleSpeakTap() {
-    if (state.isListening) return;
+    if (state.isListening) {
+      state.speakSessionId += 1;
+      if (state.activeRecognition) {
+        try {
+          state.activeRecognition.stop();
+        } catch (_) {
+          abortActiveListening();
+        }
+      }
+      if ("speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch (_) {}
+      }
+      return;
+    }
+
+    state.speakSessionId += 1;
+    const mySession = state.speakSessionId;
+
     const wrap = $("orb-wrap");
     const orb = $("speak-orb");
     const label = $("orb-label");
     const feedback = $("voice-feedback");
+    const { prompts } = getPrompts();
 
     state.isListening = true;
     wrap.classList.add("listening");
@@ -741,24 +1300,50 @@
     feedback.classList.add("hidden");
 
     try {
-      const transcript = await listenOnce();
-      feedback.textContent = `Heard: "${transcript}"`;
-      feedback.classList.remove("hidden");
-      $("work-text-input").value = transcript;
-      await parseAndOpenSheet(transcript);
-    } catch (err) {
-      const { prompts } = getPrompts();
-      let msg = prompts.errNoSpeech;
-      if (err?.code === "permission") msg = prompts.errPermission;
-      else if (err?.code === "unsupported") msg = prompts.errUnsupported;
-      else if (err?.code === "offline") msg = prompts.errOffline;
-      else if (err?.code === "network") msg = prompts.errServer;
-
-      feedback.textContent = msg;
-      feedback.classList.remove("hidden");
-      $("type-drawer").open = true;
-      $("work-text-input").focus();
-      await speak(msg);
+      while (state.speakSessionId === mySession) {
+        try {
+          const transcript = await listenOnce({
+            onInterim: (partial) => {
+              feedback.textContent = `Listening: "${partial}"`;
+              feedback.classList.remove("hidden");
+            },
+          });
+          if (state.speakSessionId !== mySession) return;
+          if (isCancelUtterance(transcript)) {
+            feedback.classList.add("hidden");
+            showToast("Cancelled.");
+            return;
+          }
+          feedback.textContent = `Heard: "${transcript}"`;
+          feedback.classList.remove("hidden");
+          $("work-text-input").value = transcript;
+          state.isListening = false;
+          wrap.classList.remove("listening");
+          orb.setAttribute("aria-pressed", "false");
+          label.textContent = "Speak";
+          await parseAndOpenSheet(transcript, { fromVoice: true });
+          return;
+        } catch (err) {
+          if (state.speakSessionId !== mySession || err?.code === "aborted") {
+            return;
+          }
+          if (err?.code === "no-speech") {
+            const retryMsg = prompts.speakRetry || prompts.errNoSpeech;
+            feedback.textContent = retryMsg;
+            feedback.classList.remove("hidden");
+            await speak(retryMsg);
+            await sleep(180);
+            continue;
+          }
+          const msg = friendlyVoiceError(err);
+          feedback.textContent = msg;
+          feedback.classList.remove("hidden");
+          $("type-drawer").open = true;
+          $("work-text-input").focus();
+          await speak(msg);
+          return;
+        }
+      }
     } finally {
       state.isListening = false;
       wrap.classList.remove("listening");
@@ -778,43 +1363,67 @@
         showToast(res.data.error || "Could not update status.");
         return;
       }
+      await loadAllData({ silent: true });
       const messages = {
-        confirmed: "Entry confirmed.",
+        confirmed: `Entry confirmed. Dihadi score: ${state.stats.score ?? 0}`,
         disputed: "Marked as disputed.",
         paid: "Marked as paid.",
         pending: "Sent again for confirmation.",
       };
       showToast(messages[status] || "Updated.");
-      await loadAllData();
     } catch (err) {
       const { prompts } = getPrompts();
       showToast(err.message === "OFFLINE" ? prompts.errOffline : prompts.errServer);
     }
   }
 
-  // Employer Voice Confirm
-  async function handleEmployerVoice(entryId, amount) {
+  // Employer Voice Confirm (keeps asking on silence or unclear speech until Yes/No)
+  async function handleEmployerVoice(entryId, amount, triggerBtn = null) {
+    state.employerVoiceSessionId += 1;
+    const mySession = state.employerVoiceSessionId;
     const { prompts } = getPrompts();
-    await speak(prompts.employerConfirm(amount));
-    try {
-      const reply = await listenOnce();
-      const yn = window.DIHADI_YES_NO.detect(reply);
-      if (yn === "yes") {
-        await changeEntryStatus(entryId, "confirmed");
-      } else if (yn === "no") {
-        await changeEntryStatus(entryId, "disputed");
-      } else {
-        showToast(prompts.unclearTap);
-        await speak(prompts.unclearTap);
-      }
-    } catch (_) {
-      showToast(prompts.unclearTap);
-      await speak(prompts.unclearTap);
+    const labelSpan = triggerBtn ? triggerBtn.querySelector("span") : null;
+
+    const isStillActive = () =>
+      state.employerVoiceSessionId === mySession && state.activeTab === "employer";
+
+    const answer = await askYesNoUntilClear({
+      promptText: prompts.employerConfirm(amount),
+      unclearText: prompts.employerUnclear || prompts.unclearTap,
+      isStillActive,
+      onStatus: (txt) => {
+        if (labelSpan) {
+          labelSpan.textContent = txt.includes("(Listening...)") ? "Listening..." : "Speaking...";
+        }
+      },
+      onHardError: (err) => {
+        const msg = friendlyVoiceError(err);
+        showToast(msg);
+        speak(msg);
+      },
+    });
+
+    if (labelSpan) labelSpan.textContent = "Answer by voice";
+
+    if (answer === "yes") {
+      await changeEntryStatus(entryId, "confirmed");
+    } else if (answer === "no") {
+      await changeEntryStatus(entryId, "disputed");
+    } else if (answer === "cancel") {
+      showToast("Cancelled.");
     }
   }
 
   // Tab switching
   function switchTab(tab) {
+    state.speakSessionId += 1;
+    state.employerVoiceSessionId += 1;
+    abortActiveListening();
+    if ("speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (_) {}
+    }
     state.activeTab = tab;
     const isEmployer = tab === "employer";
     $("worker-view").classList.toggle("hidden", isEmployer);
@@ -824,17 +1433,80 @@
     $("tab-worker").setAttribute("aria-selected", String(!isEmployer));
     $("tab-employer").setAttribute("aria-selected", String(isEmployer));
     document.querySelector(".tab-bar").classList.toggle("employer-active", isEmployer);
+    loadAllData({ silent: true });
   }
 
   // Consent Modal
-  function openConsentModal() {
+  async function startConsentVoicePrompt({ autoStarted = false } = {}) {
+    state.consentVoiceSessionId += 1;
+    const mySession = state.consentVoiceSessionId;
+    const { prompts } = getPrompts();
+    const statusEl = $("consent-voice-status");
+
+    const isStillActive = () =>
+      state.consentVoiceSessionId === mySession && !$("consent-modal").classList.contains("hidden");
+
+    const answer = await askYesNoUntilClear({
+      promptText: prompts.consentRead,
+      unclearText: prompts.consentUnclear || prompts.unclearTap,
+      isStillActive,
+      onStatus: (txt, isRetry) => {
+        statusEl.textContent = txt;
+        statusEl.classList.remove("hidden");
+        statusEl.classList.toggle("is-below", Boolean(isRetry));
+      },
+      onHardError: (err) => {
+        if (autoStarted && (err?.code === "permission" || err?.code === "unsupported")) {
+          statusEl.textContent = "Tap Yes or No below.";
+          statusEl.classList.remove("hidden");
+          statusEl.classList.remove("is-below");
+          return;
+        }
+        const msg = friendlyVoiceError(err);
+        statusEl.textContent = msg;
+        statusEl.classList.remove("hidden");
+        statusEl.classList.add("is-below");
+        speak(msg);
+      },
+    });
+
+    if (answer === "yes") {
+      statusEl.classList.add("hidden");
+      setConsent("yes");
+      showToast("Saving turned on.");
+      speak(prompts.voiceConsentSaved);
+    } else if (answer === "no") {
+      statusEl.classList.add("hidden");
+      setConsent("no");
+      showToast("Saving is turned off.");
+      speak(prompts.voiceConsentDeclined);
+    } else if (answer === "cancel") {
+      statusEl.classList.add("hidden");
+    }
+  }
+
+  function openConsentModal({ autoVoice = true } = {}) {
+    state.entrySessionId += 1;
+    abortActiveListening();
+    $("consent-voice-status").classList.add("hidden");
     $("consent-modal").classList.remove("hidden");
     $("consent-yes-btn").focus();
+    if (autoVoice) {
+      startConsentVoicePrompt({ autoStarted: true });
+    }
   }
 
   function setConsent(value) {
+    state.consentVoiceSessionId += 1;
+    abortActiveListening();
+    if ("speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (_) {}
+    }
     state.consent = value;
     localStorage.setItem(STORAGE_CONSENT, value);
+    $("consent-voice-status").classList.add("hidden");
     $("consent-modal").classList.add("hidden");
     renderConsentState();
   }
@@ -847,6 +1519,18 @@
     $("unpaid-card").addEventListener("click", () => {
       const { prompts } = getPrompts();
       speak(prompts.waitingTotal(state.stats.unpaid_total ?? 0));
+    });
+
+    $("score-tile").addEventListener("click", () => {
+      const { prompts } = getPrompts();
+      const score = state.stats.score ?? 0;
+      speak(prompts.scoreRead ? prompts.scoreRead(score) : `Your Dihadi score is ${score} out of 100.`);
+    });
+
+    $("entry-voice-resume-btn").addEventListener("click", () => {
+      state.entrySessionId += 1;
+      abortActiveListening();
+      runEntryVoiceAssistant(state.entrySessionId, { fromVoice: true });
     });
 
     $("speak-orb").addEventListener("click", handleSpeakTap);
@@ -872,11 +1556,19 @@
 
     // Entry sheet events
     ["field-employer", "field-hours", "field-amount", "field-skill"].forEach((id) => {
+      $(id).addEventListener("pointerdown", () => {
+        state.entrySessionId += 1;
+        abortActiveListening();
+      });
       $(id).addEventListener("input", () => {
+        state.entrySessionId += 1;
+        abortActiveListening();
         updateFieldNeededUI();
         refreshFairWageHint();
       });
       $(id).addEventListener("change", () => {
+        state.entrySessionId += 1;
+        abortActiveListening();
         updateFieldNeededUI();
         refreshFairWageHint();
       });
@@ -910,6 +1602,8 @@
     $("employer-list").addEventListener("click", (e) => {
       const statusBtn = e.target.closest(".js-emp-status");
       if (statusBtn) {
+        state.employerVoiceSessionId += 1;
+        abortActiveListening();
         const id = Number(statusBtn.getAttribute("data-id"));
         const status = statusBtn.getAttribute("data-status");
         changeEntryStatus(id, status);
@@ -919,12 +1613,14 @@
       if (voiceBtn) {
         const id = Number(voiceBtn.getAttribute("data-id"));
         const amount = voiceBtn.getAttribute("data-amount") || "0";
-        handleEmployerVoice(id, amount);
+        handleEmployerVoice(id, amount, voiceBtn);
       }
     });
 
     // Consent modal events
-    $("permission-btn").addEventListener("click", openConsentModal);
+    $("permission-btn").addEventListener("click", () => openConsentModal({ autoVoice: true }));
+    $("consent-fix-banner-btn").addEventListener("click", () => openConsentModal({ autoVoice: true }));
+    $("entry-fix-consent-btn").addEventListener("click", () => openConsentModal({ autoVoice: true }));
 
     $("consent-yes-btn").addEventListener("click", () => {
       setConsent("yes");
@@ -936,28 +1632,8 @@
       showToast("Saving is turned off.");
     });
 
-    $("consent-listen-btn").addEventListener("click", async () => {
-      const { prompts } = getPrompts();
-      await speak(prompts.consentRead);
-      try {
-        const reply = await listenOnce();
-        const yn = window.DIHADI_YES_NO.detect(reply);
-        if (yn === "yes") {
-          setConsent("yes");
-          showToast("Saving turned on.");
-          speak(prompts.voiceConsentSaved);
-        } else if (yn === "no") {
-          setConsent("no");
-          showToast("Saving is turned off.");
-          speak(prompts.voiceConsentDeclined);
-        }
-      } catch (_) {
-        // Leave modal open for tapping
-      }
-    });
-
     // Language sheet events
-    $("lang-picker-btn").addEventListener("click", openLanguageSheet);
+    $("lang-picker-btn").addEventListener("click", () => openLanguageSheet());
     $("close-lang-btn").addEventListener("click", closeLanguageSheet);
     $("lang-search-input").addEventListener("input", (e) => {
       renderLanguageList(e.target.value);
@@ -1015,11 +1691,14 @@
 
   // Initialize
   function init() {
+    const hasSavedLang = Boolean(localStorage.getItem(STORAGE_LANG));
     renderLanguageLabel();
     renderConsentState();
     bindEvents();
     loadAllData();
-    if (state.consent !== "yes" && state.consent !== "no") {
+    if (!hasSavedLang) {
+      openLanguageSheet({ isOnboarding: true });
+    } else if (state.consent !== "yes" && state.consent !== "no") {
       openConsentModal();
     }
   }

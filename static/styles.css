@@ -336,6 +336,9 @@ button:disabled {
   border-radius: 22px;
   padding: 14px 10px;
   text-align: center;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
 }
 
 .stat-value {
@@ -352,10 +355,92 @@ button:disabled {
   color: rgba(255, 255, 255, 0.88);
 }
 
+/* Highlighted Dihadi score tile */
+.stat-tile-score {
+  cursor: pointer;
+  border: 2px solid rgba(255, 153, 51, 0.85);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65),
+    0 0 0 3px rgba(255, 153, 51, 0.22),
+    0 12px 28px rgba(7, 16, 48, 0.42);
+}
+
+.score-head {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  color: var(--saffron);
+}
+
+.score-head .stat-label {
+  margin-top: 0;
+  color: var(--white);
+  font-weight: 800;
+}
+
+.stat-score-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 3px;
+  margin-top: 4px;
+}
+
+.score-value {
+  font-size: 1.65rem;
+  color: var(--saffron);
+}
+
+.score-max {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.82);
+}
+
+.score-bar {
+  width: 100%;
+  height: 6px;
+  margin-top: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.2);
+  overflow: hidden;
+}
+
+.score-bar-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #ff9933 0%, #ffd07b 100%);
+  transition: width 320ms var(--ease);
+}
+
+.stat-tile-score.score-boost {
+  animation: score-pop 650ms var(--ease);
+}
+
+@keyframes score-pop {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(1.06);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.btn-compact {
+  min-height: 44px;
+  padding: 8px 14px;
+  font-size: 0.88rem;
+}
+
 /* Consent off banner */
 .consent-banner {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
   padding: 14px 16px;
   border-radius: 20px;
@@ -363,9 +448,17 @@ button:disabled {
   font-size: 0.9rem;
 }
 
+.consent-banner-text {
+  flex: 1 1 180px;
+}
+
 .consent-banner svg {
   flex-shrink: 0;
   color: var(--saffron-deep);
+}
+
+.fix-it-btn {
+  flex-shrink: 0;
 }
 
 /* Speak Orb Stage */
@@ -940,6 +1033,7 @@ body.chromium-lens .orb-glass-shell {
 
 .modal-backdrop {
   align-items: center;
+  z-index: 55;
 }
 
 .sheet-backdrop {
@@ -1109,6 +1203,11 @@ body.chromium-lens .orb-glass-shell {
 }
 
 .entry-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
   padding: 12px 14px;
   border-radius: 16px;
   background: rgba(184, 58, 43, 0.12);
@@ -1116,6 +1215,10 @@ body.chromium-lens .orb-glass-shell {
   color: var(--danger);
   font-size: 0.88rem;
   font-weight: 700;
+}
+
+.entry-warning-text {
+  flex: 1 1 180px;
 }
 
 .sheet-actions {
@@ -1222,17 +1325,24 @@ body.chromium-lens .orb-glass-shell {
     color: var(--ink);
     border: 2px solid var(--line);
   }
-  .unpaid-amount {
+  .unpaid-amount,
+  .score-value {
     color: #9e4f00;
   }
   .stat-value,
   .stat-label,
+  .score-max,
+  .score-head,
+  .score-head .stat-label,
   .unpaid-label,
   .unpaid-sub,
   .speaker-hint,
   .brand-name,
   .tab-btn {
     color: var(--ink);
+  }
+  .score-bar {
+    background: rgba(15, 37, 87, 0.14);
   }
 }
 
@@ -1248,6 +1358,9 @@ body.chromium-lens .orb-glass-shell {
   }
   .stat-value,
   .stat-label,
+  .score-max,
+  .score-head,
+  .score-head .stat-label,
   .unpaid-label,
   .unpaid-sub,
   .speaker-hint,
@@ -1255,8 +1368,12 @@ body.chromium-lens .orb-glass-shell {
   .tab-btn {
     color: var(--ink) !important;
   }
-  .unpaid-amount {
+  .unpaid-amount,
+  .score-value {
     color: #9e4f00 !important;
+  }
+  .score-bar {
+    background: rgba(15, 37, 87, 0.14) !important;
   }
 }
 
@@ -1272,6 +1389,9 @@ body.no-glass .glass-dark {
 
 body.no-glass .stat-value,
 body.no-glass .stat-label,
+body.no-glass .score-max,
+body.no-glass .score-head,
+body.no-glass .score-head .stat-label,
 body.no-glass .unpaid-label,
 body.no-glass .unpaid-sub,
 body.no-glass .speaker-hint,
@@ -1280,8 +1400,13 @@ body.no-glass .tab-btn {
   color: var(--ink);
 }
 
-body.no-glass .unpaid-amount {
+body.no-glass .unpaid-amount,
+body.no-glass .score-value {
   color: #9e4f00;
+}
+
+body.no-glass .score-bar {
+  background: rgba(15, 37, 87, 0.14);
 }
 
 /* Reduced motion */

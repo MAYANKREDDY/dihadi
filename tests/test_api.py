@@ -120,6 +120,37 @@ def test_status_transitions_and_employers(client):
     assert client.post("/api/entries/999999/status", json={"status": "confirmed"}).status_code == 404
 
 
+def test_score_updates_on_confirm_and_new_day(client):
+    initial = client.get("/api/stats").get_json()
+    assert initial["score"] == 22
+
+    # Confirm the seeded pending entry (Gupta)
+    entries = client.get("/api/entries").get_json()["entries"]
+    gupta = next(e for e in entries if e["employer"] == "Gupta")
+    assert client.post(f"/api/entries/{gupta['id']}/status", json={"status": "confirmed"}).status_code == 200
+
+    after_confirm = client.get("/api/stats").get_json()
+    assert after_confirm["confirmed_count"] == 3
+    assert after_confirm["unpaid_total"] == 1300
+    assert after_confirm["score"] == 30
+
+    # Mark paid keeps score at 30 and lowers unpaid_total
+    assert client.post(f"/api/entries/{gupta['id']}/status", json={"status": "paid"}).status_code == 200
+    after_paid = client.get("/api/stats").get_json()
+    assert after_paid["score"] == 30
+    assert after_paid["unpaid_total"] == 600
+
+    # Adding a pending entry on a new day increases days_logged and score by 2
+    res_new = client.post(
+        "/api/entries",
+        json={"employer": "Mehta", "hours": 8, "amount": 700, "day": "2026-11-20"},
+    )
+    assert res_new.status_code == 201
+    after_new_day = client.get("/api/stats").get_json()
+    assert after_new_day["days_logged"] == 4
+    assert after_new_day["score"] == 32
+
+
 def test_delete_all_data(client):
     del_res = client.delete("/api/data")
     assert del_res.status_code == 200
